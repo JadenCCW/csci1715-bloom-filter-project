@@ -1,0 +1,8 @@
+name = "BloomFilter"
+defaultTargets = ["BloomFilter"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "BloomFilter"
