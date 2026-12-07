@@ -15,17 +15,22 @@ A longer walk through the argument is in [REPORT.md](REPORT.md).
 ## Building
 
 ```
+lake exe cache get
 lake build BloomFilter
 ```
 
 The toolchain is pinned in `lean-toolchain` to `leanprover/lean4:v4.33.0`, the
 version used by the course repository. With `elan` installed, it reads that
-file and downloads the right version on first use. The project depends only on
-core Lean, so there is nothing else to fetch and a build from scratch takes a
-few seconds.
+file and downloads the right version on first use.
 
-The library root imports the last module of the chain, so this one command
-checks every definition, every proof, and every example. A wrong expected value
+One file, `BloomFilter/Lattice.lean`, uses Mathlib (the same version as the
+course repository). `lake exe cache get` downloads Mathlib's prebuilt files so
+that it does not have to be compiled locally. Every other file uses core Lean
+only.
+
+The library root imports `Examples` and `Lattice`, which between them import
+everything else, so this one command checks every definition, every proof, and
+every example. A wrong expected value
 in `Examples.lean` is a build error.
 
 ## Module map
@@ -37,8 +42,11 @@ Imports run in one direction, top to bottom.
 | `BloomFilter/Basic.lean` | The types `Bits` and `Hashes` and the executable operations `empty`, `positions`, `insert`, `query`, `build`, `merge`, `mergeAll`. |
 | `BloomFilter/BitSpec.lean` | The specification predicates `Hits` and `Covered`, and the lemmas that say when a bit is on: `insert_bit`, `merge_bit`, `fold_bit`, `build_bit`, `covered_cons`, `covered_append`. |
 | `BloomFilter/Correctness.lean` | The public theorems: `merge_build`, `query_merge_of_mem`, and the supporting `query_spec`, `query_build_of_mem`, `query_merge_build`, `mergeAll_build`. |
-| `BloomFilter/Examples.lean` | Four keys, two hashes into `Fin 5`, and the checked bit patterns and query results. |
-| `BloomFilter.lean` | Library root. Imports `Examples`, which pulls in everything else. |
+| `BloomFilter/Packed.lean` | The same operations on a `BitVec m`, the map `toBits` back to the model, the lemmas showing each operation agrees with the model, and the packed versions of `merge_build` and `query_merge_of_mem`. |
+| `BloomFilter/Examples.lean` | Four keys, two hashes into `Fin 5`, and the checked bit patterns and query results, for both the model and the packed version. |
+| `BloomFilter/Lattice.lean` | Filters as a lattice, using Mathlib: merge is the join and `empty` is the bottom element. The merge laws, `build_perm` and `build_toFinset` (order and repeats do not matter), and the monotonicity results `build_mono`, `query_mono`, `query_merge_left`. |
+| `BloomFilter.lean` | Library root. Imports `Examples` and `Lattice`, which pull in everything else. |
+| `Bench.lean` | A separate benchmark executable comparing the packed filter with the model. |
 
 ## The model and why it looks this way
 
@@ -86,10 +94,11 @@ is the standard meaning of "all of zero conditions hold" and the code, the
 examples, and the theorems all follow it. The widths and hash families in the
 worked example are nonempty; the theorems cover every case.
 
-**No Mathlib.** The definitions use only `List`, `Bool`, and `Fin`, and the
-proofs need only a handful of core lemmas about them. Leaving Mathlib out keeps
-the build to a few seconds and makes the whole development easy to read end to
-end.
+**Mathlib only where it helps.** The definitions use only `List`, `Bool`, and
+`Fin`, and the main proofs need only a handful of core lemmas about them, so
+the model, the main theorems, the packed version, and the examples do not
+import Mathlib. It comes in for one file, `Lattice.lean`, where its order and
+lattice classes do real work.
 
 ## Main results
 
@@ -144,6 +153,8 @@ theorem query_merge_build (H : Hashes α m) (xs ys : List α) (x : α) :
 None of the proofs uses `sorry`, `admit`, or a new axiom. `#print axioms` on
 `merge_build`, `query_merge_of_mem`, and `mergeAll_build` reports only
 `propext` and `Quot.sound`, which are part of Lean's standard foundations.
+Some results in `Lattice.lean` also depend on `Classical.choice`, another
+standard axiom, because Mathlib's order instances for `Bool` use it.
 
 ## Proof strategy
 
@@ -235,6 +246,126 @@ open BloomFilter BloomFilter.Examples
 #eval query H (merge left right) .C   -- true
 ```
 
+## Packed implementation
+
+`BloomFilter/Packed.lean` implements the same operations on a `BitVec m`, where
+the whole filter is one number. A merge is a single bitwise OR.
+
+```lean
+def setBit (f : BitVec m) (i : Fin m) : BitVec m := f ||| BitVec.twoPow m i
+
+def insert (H : Hashes α m) (f : BitVec m) (x : α) : BitVec m :=
+  H.foldl (fun f h => setBit f (h x)) f
+
+def query (H : Hashes α m) (f : BitVec m) (x : α) : Bool :=
+  H.all fun h => f.getLsbD (h x)
+
+def build (H : Hashes α m) (xs : List α) : BitVec m := xs.foldl (insert H) empty
+def merge (f g : BitVec m) : BitVec m := f ||| g
+```
+
+The function model from `Basic.lean` is the specification for this code.
+`toBits` reads a packed filter as a function `Fin m → Bool`, and each packed
+operation is shown to agree with the model's operation:
+
+```lean
+theorem toBits_insert : toBits (insert H f x) = BloomFilter.insert H (toBits f) x
+theorem toBits_merge  : toBits (merge f g) = BloomFilter.merge (toBits f) (toBits g)
+theorem toBits_build  : toBits (build H xs) = BloomFilter.build H xs
+theorem query_eq      : query H f x = BloomFilter.query H (toBits f) x
+```
+
+Two bit vectors with the same bits are equal (`toBits_injective`), so the main
+theorems carry over to the packed filter:
+
+```lean
+theorem Packed.merge_build (H : Hashes α m) (xs ys : List α) :
+    merge (build H xs) (build H ys) = build H (xs ++ ys)
+
+theorem Packed.query_merge_of_mem (H : Hashes α m) {xs ys : List α} {x : α}
+    (hx : x ∈ xs ∨ x ∈ ys) :
+    query H (merge (build H xs) (build H ys)) x = true
+```
+
+These proofs do not repeat the argument. They translate the packed statement
+into the model with the `toBits` lemmas and then apply the model's theorem. The
+only bit-level fact needed is `toBits_setBit`: OR-ing in a one-bit mask turns
+on that bit and leaves the others alone. `toBits_setBits` extends it to a list
+of positions by induction, again with the starting filter generalized.
+
+On cost: the model's filter is a chain of closures that grows with every
+insertion, so reading a bit after `n` insertions takes `n` steps. The packed
+filter is always `m` bits. A merge is one OR over the number, and the cost of
+an insert or a query no longer depends on how many keys were inserted before.
+A `BitVec` is an immutable number, though, so setting one bit still produces a
+new `m`-bit value. An implementation on a mutable array of machine words would
+make that constant time, and is not done here.
+
+`Bench.lean` is a small benchmark that compares the two. It builds a filter
+from `n` keys and then queries the same `n` keys, with the packed version and
+with the model:
+
+```
+lake exe bench            # 1000, 2000 and 4000 keys
+lake exe bench 500 2000   # your own sizes
+```
+
+It is a separate executable, so `lake build BloomFilter` does not compile it.
+
+## Filters as a lattice
+
+`BloomFilter/Lattice.lean` looks at filters through Mathlib's order classes.
+Mathlib already orders `Fin m → Bool` pointwise: `f ≤ g` means every bit that
+is on in `f` is on in `g` (`le_iff`). Under that order merge is the join and
+the empty filter is the bottom element, and both facts hold by definition:
+
+```lean
+theorem merge_eq_sup (f g : Bits m) : merge f g = f ⊔ g := rfl
+theorem empty_eq_bot : (empty : Bits m) = ⊥ := rfl
+```
+
+Three groups of results follow.
+
+**Merge laws.** `merge_comm`, `merge_assoc`, `merge_self`, `merge_empty` and
+`empty_merge` are the semilattice laws restated for `merge`. Together with
+`merge_build` they say that machines can merge their filters in any order and
+any number of times and still end up with the filter of all the keys.
+`build_append` restates the main theorem in this language:
+`build H (xs ++ ys) = build H xs ⊔ build H ys`.
+
+**Order and repeats do not matter.** A build depends only on which keys are in
+the input:
+
+```lean
+theorem build_congr (H : Hashes α m) {xs ys : List α} (h : ∀ x, x ∈ xs ↔ x ∈ ys) :
+    build H xs = build H ys
+
+theorem build_perm (H : Hashes α m) {xs ys : List α} (h : xs.Perm ys) :
+    build H xs = build H ys
+
+theorem build_toFinset [DecidableEq α] (H : Hashes α m) {xs ys : List α}
+    (h : xs.toFinset = ys.toFinset) : build H xs = build H ys
+```
+
+`build_congr` comes straight from `build_bit`: whether bit `i` is on only asks
+whether some key in the list hashes to `i`. The other two are special cases.
+
+**Monotonicity.** More keys can only turn bits on, and more bits can only make
+more queries pass:
+
+```lean
+theorem build_mono (H : Hashes α m) {xs ys : List α} (h : xs ⊆ ys) :
+    build H xs ≤ build H ys
+
+theorem query_mono (H : Hashes α m) (x : α) : Monotone fun f : Bits m => query H f x
+
+theorem query_merge_left (H : Hashes α m) (f g : Bits m) (x : α)
+    (h : query H f x = true) : query H (merge f g) x = true
+```
+
+So a merge never turns a "yes" into a "no". It can only add positives, which
+is what the key C in the example shows.
+
 ## Extension: many batches
 
 Beyond the two main results, `mergeAll` merges a list of filters, with the
@@ -252,12 +383,12 @@ each step.
 
 ## Scope and limitations
 
-- **The model is a specification, not a storage format.** A filter here is a
-  closure, not a packed bit array. Each insertion wraps the previous filter in
-  another function, so reading one bit after `n` insertions walks through `n`
-  closures. The code runs, and the examples evaluate it, but it says nothing
-  about the time or memory use of a real implementation. Connecting a packed
-  representation to this model would be a separate refinement proof.
+- **The packed filter is a bit vector, not a mutable array.** The function
+  model is the specification and `Packed.lean` is the implementation proved
+  against it. The packed filter stores `m` bits and merges with one OR, but
+  each bit it sets builds a new `m`-bit number. A version on a mutable array
+  of machine words, with constant-time inserts, would need its own refinement
+  proof.
 - **Insertion only.** There is no deletion. Standard Bloom filters do not
   support it, and the merge theorem relies on bits only ever being turned on.
 - **No probabilities.** The project proves which bits are set and that there

@@ -1,4 +1,4 @@
-import BloomFilter.Correctness
+import BloomFilter.Packed
 
 /-
   A small example: four keys, two hashes, five bits.
@@ -65,5 +65,20 @@ example : [A, B, C, D].map (query Hnone (build Hnone [A, B])) = [true, true, tru
 
 -- three batches at once
 example : bits (mergeAll ([[A], [], [B]].map (build H))) = bits (build H [A, B]) := by decide
+
+-- The packed version on the same keys. Index 0 is the lowest bit, so the
+-- bits 1 1 1 1 0 from above are the number 0b01111.
+def pleft : BitVec 5 := Packed.build H [A]
+def pright : BitVec 5 := Packed.build H [B]
+
+example : pleft = 0b00011#5 := by decide
+example : pright = 0b01100#5 := by decide
+example : Packed.merge pleft pright = 0b01111#5 := by decide
+example : Packed.build H [A, B] = 0b01111#5 := by decide
+example : bits (Packed.toBits (Packed.merge pleft pright)) = [1, 1, 1, 1, 0] := by decide
+example : [A, B, C, D].map (Packed.query H pleft) = [true, false, false, false] := by decide
+example : [A, B, C, D].map (Packed.query H pright) = [false, true, false, false] := by decide
+example : [A, B, C, D].map (Packed.query H (Packed.merge pleft pright)) =
+    [true, true, true, false] := by decide
 
 end BloomFilter.Examples
