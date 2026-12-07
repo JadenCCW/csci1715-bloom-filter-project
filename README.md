@@ -23,13 +23,13 @@ The toolchain is pinned in `lean-toolchain` to `leanprover/lean4:v4.33.0`, the
 version used by the course repository. With `elan` installed, it reads that
 file and downloads the right version on first use.
 
-One file, `BloomFilter/Lattice.lean`, uses Mathlib (the same version as the
-course repository). `lake exe cache get` downloads Mathlib's prebuilt files so
-that it does not have to be compiled locally. Every other file uses core Lean
-only.
+Two files, `BloomFilter/Lattice.lean` and `BloomFilter/Sizing.lean`, use
+Mathlib (the same version as the course repository). `lake exe cache get`
+downloads Mathlib's prebuilt files so that it does not have to be compiled
+locally. Every other file uses core Lean only.
 
-The library root imports `Examples` and `Lattice`, which between them import
-everything else, so this one command checks every definition, every proof, and
+The library root imports `Examples`, `Lattice` and `Sizing`, which between them
+import everything else, so this one command checks every definition, every proof, and
 every example. A wrong expected value
 in `Examples.lean` is a build error.
 
@@ -45,7 +45,8 @@ Imports run in one direction, top to bottom.
 | `BloomFilter/Packed.lean` | The same operations on a `BitVec m`, the map `toBits` back to the model, the lemmas showing each operation agrees with the model, and the packed versions of `merge_build` and `query_merge_of_mem`. |
 | `BloomFilter/Examples.lean` | Four keys, two hashes into `Fin 5`, and the checked bit patterns and query results, for both the model and the packed version. |
 | `BloomFilter/Lattice.lean` | Filters as a lattice, using Mathlib: merge is the join and `empty` is the bottom element. The merge laws, `build_perm` and `build_toFinset` (order and repeats do not matter), and the monotonicity results `build_mono`, `query_mono`, `query_merge_left`. |
-| `BloomFilter.lean` | Library root. Imports `Examples` and `Lattice`, which pull in everything else. |
+| `BloomFilter/Sizing.lean` | The usual sizing rule for a Bloom filter, using Mathlib's real numbers. It takes the textbook false-positive approximation as given and is separate from the verified filter. |
+| `BloomFilter.lean` | Library root. Imports `Examples`, `Lattice` and `Sizing`, which pull in everything else. |
 | `Bench.lean` | A separate benchmark executable comparing the packed filter with the model. |
 
 ## The model and why it looks this way
@@ -97,8 +98,9 @@ worked example are nonempty; the theorems cover every case.
 **Mathlib only where it helps.** The definitions use only `List`, `Bool`, and
 `Fin`, and the main proofs need only a handful of core lemmas about them, so
 the model, the main theorems, the packed version, and the examples do not
-import Mathlib. It comes in for one file, `Lattice.lean`, where its order and
-lattice classes do real work.
+import Mathlib. It comes in for two files: `Lattice.lean`, where its order and
+lattice classes do real work, and `Sizing.lean`, which needs real numbers,
+`exp` and `log`.
 
 ## Main results
 
@@ -153,8 +155,8 @@ theorem query_merge_build (H : Hashes α m) (xs ys : List α) (x : α) :
 None of the proofs uses `sorry`, `admit`, or a new axiom. `#print axioms` on
 `merge_build`, `query_merge_of_mem`, and `mergeAll_build` reports only
 `propext` and `Quot.sound`, which are part of Lean's standard foundations.
-Some results in `Lattice.lean` also depend on `Classical.choice`, another
-standard axiom, because Mathlib's order instances for `Bool` use it.
+Results in `Lattice.lean` and `Sizing.lean` also depend on `Classical.choice`,
+another standard axiom, which Mathlib's order instances and real numbers use.
 
 ## Proof strategy
 
@@ -366,6 +368,57 @@ theorem query_merge_left (H : Hashes α m) (f g : Bits m) (x : α)
 So a merge never turns a "yes" into a "no". It can only add positives, which
 is what the key C in the example shows.
 
+## Sizing rule (from an assumed formula)
+
+`BloomFilter/Sizing.lean` is different in kind from the rest of the project,
+and it is important to be clear about what it does and does not show.
+
+**What is assumed.** The file does not prove anything about false-positive
+rates. It takes the textbook approximation for the false-positive rate of a
+filter with `m` bits, `k` hashes and `n` inserted keys as a definition:
+
+```lean
+/-- The textbook approximation of the false-positive rate. Assumed, not derived. -/
+noncomputable def fpApprox (m n k : ℝ) : ℝ :=
+  (1 - exp (-(k * n / m))) ^ k
+```
+
+That formula comes from modelling the hashes as random and independent, which
+the verified filter never does (its theorems hold for arbitrary fixed hashes).
+Even under that model the formula is only an approximation, because it treats
+the bits as independent and they are not. Nothing in this file connects
+`fpApprox` to the `query` function from `Basic.lean`.
+
+**What is proved.** Only the algebra from that formula to the usual sizing
+rule. With the standard choices
+
+```lean
+noncomputable def hashesFor (m n : ℝ) : ℝ := m / n * log 2          -- k = (m/n) ln 2
+noncomputable def bitsFor (n p : ℝ) : ℝ := -(n * log p) / (log 2) ^ 2  -- m = -n ln p / (ln 2)²
+```
+
+the results are:
+
+```lean
+theorem fpApprox_hashesFor (hm : 0 < m) (hn : 0 < n) :
+    fpApprox m n (hashesFor m n) = (1 / 2) ^ hashesFor m n
+
+theorem fpApprox_bitsFor (hn : 0 < n) (hp : 0 < p) (hp1 : p < 1) :
+    fpApprox (bitsFor n p) n (hashesFor (bitsFor n p) n) = p
+
+theorem bitsFor_half (hp : 0 < p) : bitsFor n (p / 2) = bitsFor n p + n / log 2
+```
+
+In words: with `k = (m/n) ln 2` hashes the approximate rate is `(1/2)^k`; with
+`bitsFor n p` bits and that many hashes the approximate rate is exactly the
+target `p`; and halving the target costs `n / ln 2` more bits, about 1.44 bits
+per key.
+
+**What is not proved.** That `k = (m/n) ln 2` is the choice of `k` that
+minimizes `fpApprox`. That is a calculus argument and is not done here. The
+file also treats `m`, `n` and `k` as real numbers, while a real filter needs
+whole numbers of bits and hashes.
+
 ## Extension: many batches
 
 Beyond the two main results, `mergeAll` merges a list of filters, with the
@@ -392,8 +445,9 @@ each step.
 - **Insertion only.** There is no deletion. Standard Bloom filters do not
   support it, and the merge theorem relies on bits only ever being turned on.
 - **No probabilities.** The project proves which bits are set and that there
-  are no false negatives. It does not estimate how often false positives
-  occur, which would require assumptions about the hashes.
+  are no false negatives. It does not prove how often false positives occur,
+  which would require a model of random hashes. `Sizing.lean` works from the
+  textbook approximation as an assumption and does not close that gap.
 - **Compatibility is assumed in the statement.** The theorems apply when both
   filters were built with the same `H`. Nothing detects or repairs a merge of
   filters built with different hashes.
